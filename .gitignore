@@ -1,0 +1,22 @@
+# 비밀값
+.env
+
+# 수집한 원본·대용량 데이터
+data/
+*.parquet
+checkpoints/
+
+# Airflow·Spark 로컬 실행 파일
+airflow/
+logs/
+*.db
+spark-warehouse/
+metastore_db/
+derby.log
+
+# 파이썬
+__pycache__/
+.venv/
+
+# macOS
+.DS_Store
