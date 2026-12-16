@@ -1,0 +1,7 @@
+# Kafka 브로커 1대(KRaft 단일 노드). 이미지 기본 설정이 localhost:9092 로 접속을 받습니다.
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    ports:
+      - "127.0.0.1:9092:9092"  # 내 컴퓨터에서만 접속(IPv4)
+      - "[::1]:9092:9092"  # 맥은 localhost 를 IPv6 로 먼저 찾으므로 같이 엽니다

@@ -1,7 +1,7 @@
-"""이더리움 공개 RPC 에서 새 블록을 받아 블록·거래 JSONL 파일로 저장합니다.
+"""이더리움 공개 RPC 에서 새 블록을 받아 Kafka 토픽 eth.blocks, eth.transactions 로 보냅니다.
 밀린 블록은 1초 간격으로 받고, 최신 블록까지 받으면 12초 더 쉬고 다시 확인합니다.
-블록 번호마다 data/blocks/번호.jsonl, data/transactions/번호.jsonl 두 파일을 만듭니다.
-다시 켜면 data/last_block.txt 의 다음 블록부터 이어 받습니다.
+두 토픽 전송이 모두 확인된 블록 번호를 data/last_sent_block.txt 에 적고, 다시 켜면 그 다음 블록부터 보냅니다.
+실행 전에 docker compose up -d 로 Kafka 를 켜고 토픽 두 개를 만들어 둡니다(README 3차시 절).
 실행: 레포 루트에서 pip install -r requirements.txt 후 python producer.py (끝낼 때는 Ctrl+C)
 """
 import json
@@ -11,14 +11,17 @@ import time
 from datetime import datetime, timezone
 
 import requests
+from confluent_kafka import Producer
 
 RPC_URL = "https://ethereum-rpc.publicnode.com"  # 공개 JSON-RPC 주소(키 불필요)
 POLL_SECONDS = 12  # 새 블록을 기다리거나 실패 후 다시 시도하기 전에 쉬는 시간(초)
 BLOCK_SLEEP = 1  # 밀린 블록을 따라잡을 때 블록 사이에 쉬는 시간(초)
 TIMEOUT = 10  # 서버가 이 시간(초) 동안 응답하지 않으면 실패로 봅니다(전체 받는 시간 제한은 아님)
-BLOCKS_DIR = "data/blocks"  # 블록 파일 폴더
-TX_DIR = "data/transactions"  # 거래 파일 폴더
-LAST_BLOCK_FILE = "data/last_block.txt"  # 마지막으로 저장을 끝낸 블록 번호
+KAFKA_SERVER = "localhost:9092"  # docker compose 로 띄운 Kafka 주소
+BLOCK_TOPIC = "eth.blocks"  # 블록 토픽(파티션 1개)
+TX_TOPIC = "eth.transactions"  # 거래 토픽(파티션 3개)
+BLOCK_KEY = "eth-mainnet"  # 블록 메시지 key: 모든 블록을 한 파티션에 보낸 순서대로 모읍니다
+LAST_BLOCK_FILE = "data/last_sent_block.txt"  # 마지막으로 전송을 끝낸 블록 번호(2차시 last_block.txt 와 따로 씁니다)
 LOG_FILE = "logs/producer.log"  # 로그 파일
 SESSION = requests.Session()  # HTTP 연결을 재사용합니다
 
@@ -51,8 +54,10 @@ def get_block(number: int) -> dict:
 def to_block_record(block: dict) -> dict:
     """RPC 블록을 eth.blocks 형식으로 바꿉니다."""
     block_time = datetime.fromtimestamp(int(block["timestamp"], 16), timezone.utc)  # UTC 시각
+    number = int(block["number"], 16)
     return {
-        "block_number": int(block["number"], 16),
+        "event_id": f"block:{number}",  # 원본 블록 번호로 만들어 다시 받아도 같습니다
+        "block_number": number,
         "block_time": block_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tx_count": len(block["transactions"]),
         "base_fee_gwei": int(block["baseFeePerGas"], 16) / 10**9,  # wei -> gwei
@@ -64,6 +69,7 @@ def to_tx_records(block: dict, block_record: dict) -> list[dict]:
     records = []
     for tx in block["transactions"]:
         records.append({
+            "event_id": f"tx:{tx['hash']}",  # 이더리움이 거래마다 정한 해시라 다시 받아도 같습니다
             "tx_hash": tx["hash"],
             "block_number": block_record["block_number"],
             "block_time": block_record["block_time"],
@@ -89,20 +95,29 @@ def check_gas_price(block_record: dict, tx_records: list[dict]) -> int:
     return warn_count
 
 
-def save_block(block_record: dict, tx_records: list[dict]) -> None:
-    """거래 파일, 블록 파일 순서로 덮어써 저장합니다."""
-    # 중간에 멈춰도 번호는 그대로라 다시 켜면 같은 블록을 받아 덮어쓰므로 중복이 생기지 않습니다
-    # 블록이 다 저장됐는지는 파일이 있는지가 아니라, main() 이 두 파일을 다 쓴 뒤 적는 last_block.txt 번호로 판단합니다
+def send_block(producer: Producer, block_record: dict, tx_records: list[dict]) -> None:
+    """거래 메시지, 블록 메시지 순서로 Kafka 에 보내고 모두 도착했는지 확인합니다."""
+    # 하나라도 실패하면 번호를 기록하지 않아 같은 블록을 다시 보냅니다
+    # 이때 먼저 도착한 메시지는 한 번 더 들어가므로 중복이 생길 수 있습니다(중복은 4회차 저장 단계에서 event_id 로 거를 예정입니다)
+    errors = []  # 전송에 실패한 메시지의 오류를 모읍니다
+
+    def on_delivery(err, msg):
+        """Kafka 가 메시지마다 결과를 알려 줄 때 불립니다. 성공이면 err 가 None 입니다."""
+        if err is not None:
+            errors.append(err)
+
     number = block_record["block_number"]
-    with open(f"{TX_DIR}/{number}.jsonl", "w", encoding="utf-8") as f:
-        for rec in tx_records:  # 거래가 0건이면 빈 파일이 됩니다
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    with open(f"{BLOCKS_DIR}/{number}.jsonl", "w", encoding="utf-8") as f:
-        f.write(json.dumps(block_record, ensure_ascii=False) + "\n")
+    for rec in tx_records:
+        # key 가 블록 번호라서 같은 블록의 거래는 같은 파티션에 모입니다
+        producer.produce(TX_TOPIC, key=str(number), value=json.dumps(rec, ensure_ascii=False), on_delivery=on_delivery)
+    producer.produce(BLOCK_TOPIC, key=BLOCK_KEY, value=json.dumps(block_record, ensure_ascii=False), on_delivery=on_delivery)
+    producer.flush()  # 보낸 메시지가 모두 성공이나 실패로 끝날 때까지 기다립니다
+    if errors:  # flush() 만으로는 실패를 알 수 없어 위에서 모은 오류를 봅니다
+        raise RuntimeError(f"Kafka 전송 실패 {len(errors)}건: {errors[0]}")
 
 
 def read_last_block() -> int | None:
-    """마지막으로 저장한 블록 번호를 읽습니다. 파일이 없으면 None 입니다."""
+    """마지막으로 전송한 블록 번호를 읽습니다. 파일이 없으면 None 입니다."""
     if not os.path.exists(LAST_BLOCK_FILE):
         return None
     with open(LAST_BLOCK_FILE, encoding="utf-8") as f:
@@ -111,21 +126,21 @@ def read_last_block() -> int | None:
         # 최신 블록부터 몰래 다시 시작하지 않고 멈춰서 사람이 고치게 합니다
         logging.error(
             f"{LAST_BLOCK_FILE} 내용이 블록 번호가 아닙니다: {text!r}. "
-            "data/blocks/ 에서 가장 큰 번호보다 1 작은 번호를 적어 넣고 다시 실행하세요(그 다음 블록부터 다시 받아 덮어씁니다)."
+            "logs/producer.log 에서 마지막 '블록 N 전송' 줄의 N 을 적어 넣고 다시 실행하세요(그 다음 블록부터 보냅니다)."
         )
         raise SystemExit(1)
     return int(text)
 
 
 def write_last_block(number: int) -> None:
-    """저장을 끝낸 블록 번호를 기록합니다."""
+    """전송을 끝낸 블록 번호를 기록합니다."""
     with open(LAST_BLOCK_FILE, "w", encoding="utf-8") as f:
         f.write(f"{number}\n")
 
 
 def main() -> None:
-    """새 블록을 계속 받아 저장합니다. Ctrl+C 로 끝냅니다."""
-    for folder in (BLOCKS_DIR, TX_DIR, "logs"):
+    """새 블록을 계속 받아 Kafka 로 보냅니다. Ctrl+C 로 끝냅니다."""
+    for folder in ("data", "logs"):
         os.makedirs(folder, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
@@ -134,15 +149,16 @@ def main() -> None:
         handlers=[logging.StreamHandler(), logging.FileHandler(LOG_FILE, encoding="utf-8")],
     )
 
-    last_saved = read_last_block()
-    latest = get_latest_number()  # 시작 단계 오류는 잡지 않습니다(저장한 것이 없어 손해가 없음)
-    next_number = latest if last_saved is None else last_saved + 1  # 처음 실행이면 최신 블록부터
+    producer = Producer({"bootstrap.servers": KAFKA_SERVER})  # 다른 설정은 기본값을 씁니다
+    last_sent = read_last_block()
+    latest = get_latest_number()  # 시작 단계 오류는 잡지 않습니다(보낸 것이 없어 손해가 없음)
+    next_number = latest if last_sent is None else last_sent + 1  # 처음 실행이면 최신 블록부터
     logging.info(
-        f"수집 시작: 마지막 저장 블록 {last_saved if last_saved is not None else '없음'}, "
+        f"수집 시작: 마지막 전송 블록 {last_sent if last_sent is not None else '없음'}, "
         f"최신 블록 {latest}, 시작 블록 {next_number}, 밀린 블록 {max(0, latest - next_number + 1)}개"
     )
     started = time.monotonic()
-    saved_blocks = saved_txs = fail_count = warn_count = 0
+    sent_blocks = sent_txs = fail_count = warn_count = 0
     try:
         while True:
             try:
@@ -152,15 +168,15 @@ def main() -> None:
                     block = get_block(next_number)
                     block_record = to_block_record(block)
                     tx_records = to_tx_records(block, block_record)
-                    save_block(block_record, tx_records)
-                    write_last_block(next_number)  # 저장이 끝난 뒤에만 번호를 기록합니다
+                    send_block(producer, block_record, tx_records)
+                    write_last_block(next_number)  # 두 토픽 전송이 확인된 뒤에만 번호를 기록합니다
                     next_number += 1  # 번호 기록 바로 뒤에 올려 기록과 어긋나지 않게 합니다
                     seconds = time.monotonic() - t0
-                    saved_blocks += 1
-                    saved_txs += len(tx_records)
-                    # 저장 실패로 같은 블록을 다시 받을 때 경고가 두 번 세지지 않도록 저장 뒤에 셉니다
+                    sent_blocks += 1
+                    sent_txs += len(tx_records)
+                    # 전송 실패로 같은 블록을 다시 받을 때 경고가 두 번 세지지 않도록 전송 뒤에 셉니다
                     warn_count += check_gas_price(block_record, tx_records)
-                    logging.info(f"블록 {block_record['block_number']} 저장: 거래 {len(tx_records)}건, 소요 {seconds:.2f}초")
+                    logging.info(f"블록 {block_record['block_number']} 전송: 거래 {len(tx_records)}건, 소요 {seconds:.2f}초")
                     time.sleep(BLOCK_SLEEP)
             except Exception as e:  # Ctrl+C 는 Exception 이 아니라서 여기서 잡히지 않습니다
                 fail_count += 1  # 번호를 올리지 않았으니 다음에 같은 블록부터 다시 받습니다
@@ -172,8 +188,8 @@ def main() -> None:
     except KeyboardInterrupt:
         run_seconds = time.monotonic() - started
         logging.info(
-            f"수집 종료(Ctrl+C): 실행 {run_seconds:.0f}초, 저장 블록 {saved_blocks}개, "
-            f"거래 {saved_txs}건, 실패 {fail_count}건, 경고 {warn_count}건, "
+            f"수집 종료(Ctrl+C): 실행 {run_seconds:.0f}초, 전송 블록 {sent_blocks}개, "
+            f"거래 {sent_txs}건, 실패 {fail_count}건, 경고 {warn_count}건, "
             f"다음 시작 블록 {next_number}"
         )
 
