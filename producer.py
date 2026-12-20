@@ -1,9 +1,11 @@
 """이더리움 공개 RPC 에서 새 블록을 받아 Kafka 토픽 eth.blocks, eth.transactions 로 보냅니다.
 밀린 블록은 1초 간격으로 받고, 최신 블록까지 받으면 12초 더 쉬고 다시 확인합니다.
 두 토픽 전송이 모두 확인된 블록 번호를 data/last_sent_block.txt 에 적고, 다시 켜면 그 다음 블록부터 보냅니다.
-실행 전에 docker compose up -d 로 Kafka 를 켜고 토픽 두 개를 만들어 둡니다(README 3차시 절).
+실행 전에 docker compose up -d 로 Kafka 를 켜고 토픽 두 개를 만들어 둡니다(README 실행 방법).
 실행: 레포 루트에서 pip install -r requirements.txt 후 python producer.py (끝낼 때는 Ctrl+C)
+정해진 블록까지만 보내려면 python producer.py --until <블록 번호> (번호 파일이 있어야 합니다)
 """
+import argparse
 import json
 import logging
 import os
@@ -60,7 +62,8 @@ def to_block_record(block: dict) -> dict:
         "block_number": number,
         "block_time": block_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tx_count": len(block["transactions"]),
-        "base_fee_gwei": int(block["baseFeePerGas"], 16) / 10**9,  # wei -> gwei
+        "base_fee_gwei": int(block["baseFeePerGas"], 16) / 10**9,  # 읽기 편한 값(wei -> gwei)
+        "base_fee_wei": int(block["baseFeePerGas"], 16),  # 원본 정수(wei)
     }
 
 
@@ -75,8 +78,10 @@ def to_tx_records(block: dict, block_record: dict) -> list[dict]:
             "block_time": block_record["block_time"],
             "from_address": tx["from"],
             "to_address": tx.get("to"),  # 컨트랙트 생성 거래는 None -> JSON null
-            "value_eth": int(tx["value"], 16) / 10**18,  # wei -> ETH
-            "gas_price_gwei": int(tx["gasPrice"], 16) / 10**9,  # wei -> gwei
+            "value_eth": int(tx["value"], 16) / 10**18,  # 읽기 편한 값(wei -> ETH)
+            "value_wei": str(int(tx["value"], 16)),  # 원본 정수(wei). 100 ETH 가 1e20 wei 라 64비트 정수를 넘을 수 있어 문자열로 둡니다
+            "gas_price_gwei": int(tx["gasPrice"], 16) / 10**9,  # 읽기 편한 값(wei -> gwei)
+            "gas_price_wei": int(tx["gasPrice"], 16),  # 원본 정수(wei)
         })
     return records
 
@@ -86,7 +91,7 @@ def check_gas_price(block_record: dict, tx_records: list[dict]) -> int:
     warn_count = 0
     base_fee = block_record["base_fee_gwei"]
     for tx in tx_records:
-        if tx["gas_price_gwei"] < base_fee:  # 같으면 경고가 아닙니다
+        if tx["gas_price_wei"] < block_record["base_fee_wei"]:  # wei 정수로 비교합니다. 같으면 경고가 아닙니다
             warn_count += 1
             logging.warning(
                 f"경고: 블록 {tx['block_number']} 거래 {tx['tx_hash']} "
@@ -98,7 +103,7 @@ def check_gas_price(block_record: dict, tx_records: list[dict]) -> int:
 def send_block(producer: Producer, block_record: dict, tx_records: list[dict]) -> None:
     """거래 메시지, 블록 메시지 순서로 Kafka 에 보내고 모두 도착했는지 확인합니다."""
     # 하나라도 실패하면 번호를 기록하지 않아 같은 블록을 다시 보냅니다
-    # 이때 먼저 도착한 메시지는 한 번 더 들어가므로 중복이 생길 수 있습니다(중복은 4회차 저장 단계에서 event_id 로 거를 예정입니다)
+    # 이때 먼저 도착한 메시지는 한 번 더 들어가므로 중복이 생길 수 있습니다(중복은 Spark 처리 단계 preprocess.py 에서 event_id 로 거릅니다)
     errors = []  # 전송에 실패한 메시지의 오류를 모읍니다
 
     def on_delivery(err, msg):
@@ -139,7 +144,10 @@ def write_last_block(number: int) -> None:
 
 
 def main() -> None:
-    """새 블록을 계속 받아 Kafka 로 보냅니다. Ctrl+C 로 끝냅니다."""
+    """새 블록을 계속 받아 Kafka 로 보냅니다. Ctrl+C 나 --until 블록에서 끝냅니다."""
+    parser = argparse.ArgumentParser(description="이더리움 블록과 거래를 Kafka 로 보냅니다")
+    parser.add_argument("--until", type=int, help="이 블록 번호까지 보내고 끝냅니다(없으면 Ctrl+C 까지 계속)")
+    args = parser.parse_args()
     for folder in ("data", "logs"):
         os.makedirs(folder, exist_ok=True)
     logging.basicConfig(
@@ -151,6 +159,13 @@ def main() -> None:
 
     producer = Producer({"bootstrap.servers": KAFKA_SERVER})  # 다른 설정은 기본값을 씁니다
     last_sent = read_last_block()
+    if args.until is not None:
+        if last_sent is None:  # 번호 파일이 없으면 최신 블록부터 시작하므로 원하는 구간을 보낼 수 없습니다
+            logging.error(f"--until 을 쓰려면 {LAST_BLOCK_FILE} 에 시작 블록 바로 앞 번호를 적어 두세요.")
+            raise SystemExit(1)
+        if last_sent >= args.until:
+            logging.info(f"이미 블록 {last_sent} 까지 보냈습니다(--until {args.until}). 보낼 블록이 없어 끝냅니다.")
+            return
     latest = get_latest_number()  # 시작 단계 오류는 잡지 않습니다(보낸 것이 없어 손해가 없음)
     next_number = latest if last_sent is None else last_sent + 1  # 처음 실행이면 최신 블록부터
     logging.info(
@@ -163,7 +178,8 @@ def main() -> None:
         while True:
             try:
                 latest = get_latest_number()
-                while next_number <= latest:
+                end = latest if args.until is None else min(latest, args.until)  # --until 블록을 넘지 않습니다
+                while next_number <= end:
                     t0 = time.monotonic()
                     block = get_block(next_number)
                     block_record = to_block_record(block)
@@ -184,14 +200,18 @@ def main() -> None:
                     f"실패: 블록 {next_number} 처리 중 {type(e).__name__}: {str(e)[:200]} "
                     f"({POLL_SECONDS}초 뒤 같은 블록부터 다시)"
                 )
+            if args.until is not None and next_number > args.until:
+                break  # 목표 블록까지 보냈으니 기다리지 않고 끝냅니다
             time.sleep(POLL_SECONDS)
+        reason = f"--until {args.until} 도달"
     except KeyboardInterrupt:
-        run_seconds = time.monotonic() - started
-        logging.info(
-            f"수집 종료(Ctrl+C): 실행 {run_seconds:.0f}초, 전송 블록 {sent_blocks}개, "
-            f"거래 {sent_txs}건, 실패 {fail_count}건, 경고 {warn_count}건, "
-            f"다음 시작 블록 {next_number}"
-        )
+        reason = "Ctrl+C"
+    run_seconds = time.monotonic() - started
+    logging.info(
+        f"수집 종료({reason}): 실행 {run_seconds:.0f}초, 전송 블록 {sent_blocks}개, "
+        f"거래 {sent_txs}건, 실패 {fail_count}건, 경고 {warn_count}건, "
+        f"다음 시작 블록 {next_number}"
+    )
 
 
 if __name__ == "__main__":

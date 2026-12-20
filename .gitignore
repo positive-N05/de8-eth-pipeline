@@ -1,8 +1,9 @@
 # 비밀값
 .env
 
-# 수집한 원본·대용량 데이터
+# 수집한 원본·대용량 데이터와 Spark 결과
 data/
+output/
 *.parquet
 checkpoints/
 

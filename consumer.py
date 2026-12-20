@@ -1,6 +1,6 @@
 """Kafka 토픽 eth.blocks, eth.transactions 의 메시지를 읽어 토픽별 JSONL 파일에 덧붙여 저장합니다.
 메시지 한 건을 파일에 쓴 뒤에 다음에 읽을 위치(offset + 1)를 커밋하므로, 멈췄다 다시 켜면 마지막으로 저장한 메시지 다음부터 이어 받습니다.
-같은 메시지가 다시 들어와도 거르지 않고 그대로 저장합니다(중복은 4회차 저장 단계에서 event_id 로 거를 예정입니다).
+같은 메시지가 다시 들어와도 거르지 않고 그대로 저장합니다(중복은 Spark 처리 단계 preprocess.py 에서 event_id 로 거릅니다).
 실행: 레포 루트에서 python consumer.py (끝낼 때는 Ctrl+C)
 """
 import json
