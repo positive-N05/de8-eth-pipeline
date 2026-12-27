@@ -1,7 +1,8 @@
 """Consumer 가 저장한 거래 JSONL 을 Spark 로 읽어 event_id 로 중복을 거르고, 블록별 가스비 요약을 Parquet 로 저장합니다.
-처리할 날짜(block_time 의 UTC 날짜)를 --date 로 받고, 결과는 output/block_gas/date=<날짜>/ 폴더에 씁니다.
+처리할 날짜(block_time 의 UTC 날짜)를 --date 로 받아 그 날짜 폴더만 읽고, 결과는 output/block_gas/date=<날짜>/ 폴더에 씁니다.
+입력이 0건인 날짜는 이유를 로그에 남기고 실패(종료 코드 1)로 끝냅니다.
 같은 날짜를 다시 실행하면 그 날짜 폴더만 덮어써서 결과가 두 배로 늘지 않습니다.
-실행: 레포 루트에서 가상환경을 켜고 spark-submit preprocess.py --date 2026-12-16 (Java 17 이상 필요)
+실행: 레포 루트에서 .venv 를 켜고 spark-submit preprocess.py --date 2026-12-17 (Java 17 이상 필요)
 """
 import argparse
 import logging
@@ -12,7 +13,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, LongType, StringType, StructField, StructType, TimestampType
 
-INPUT_PATH = "data/consumed/eth.transactions.jsonl"  # consumer.py 가 저장한 거래(다시 보낸 중복이 남아 있음)
+INPUT_PATH = "data/consumed/eth.transactions"  # consumer.py 가 저장한 거래(date=YYYY-MM-DD 폴더, 중복이 남아 있음)
 OUTPUT_PATH = "output/block_gas"  # 날짜별 폴더(date=YYYY-MM-DD)가 이 아래에 생깁니다
 LOG_FILE = "logs/preprocess.log"  # 로그 파일
 LARGE_WEI = "100000000000000000000"  # 큰 송금 기준 100 ETH = 10^20 wei (64비트 정수를 넘어 문자열로 적습니다)
@@ -33,6 +34,12 @@ TX_SCHEMA = StructType([
 REQUIRED = ["event_id", "block_number", "block_time", "value_wei", "gas_price_wei"]  # 비어 있으면 안 되는 필드
 
 
+def stop_empty(day: str) -> None:
+    """입력이 0건인 날짜는 성공으로 두면 다시 수집해야 한다는 것을 알 수 없으므로 실패로 끝냅니다."""
+    logging.error(f"[{day}] 입력 0건: 수집이 안 된 날짜라 실패로 끝냅니다")
+    raise SystemExit(1)
+
+
 def main() -> None:
     """한 날짜의 거래를 읽고, 거르고, 블록별로 집계해 저장합니다."""
     parser = argparse.ArgumentParser(description="거래 JSONL 을 블록별 가스비 요약 Parquet 로 바꿉니다")
@@ -48,31 +55,31 @@ def main() -> None:
     )
     logging.getLogger("py4j").setLevel(logging.WARNING)  # Spark 연결 라이브러리의 안내 줄은 남기지 않습니다
 
+    day_path = f"{INPUT_PATH}/date={day}"
+    if not os.path.exists(day_path):  # 받은 거래가 없으면 날짜 폴더도 없습니다
+        stop_empty(day)
+
     spark = (
         SparkSession.builder.appName("block_gas")
-        .config("spark.sql.session.timeZone", "UTC")  # 날짜를 UTC 기준으로 나눕니다
+        .config("spark.sql.session.timeZone", "UTC")  # 시각을 UTC 로 다룹니다
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")  # 덮어쓸 때 이번 날짜 폴더만 바꿉니다
         .config("spark.log.level", "WARN")  # Spark 안내 메시지를 줄입니다
         .getOrCreate()
     )
 
     # FAILFAST: 스키마와 맞지 않는 줄이 있으면 null 로 채우지 않고 바로 멈춥니다
-    raw = spark.read.schema(TX_SCHEMA).option("mode", "FAILFAST").json(INPUT_PATH)
+    raw = spark.read.schema(TX_SCHEMA).option("mode", "FAILFAST").json(day_path)
     for name in REQUIRED:
         empty = raw.filter(F.col(name).isNull()).count()
         if empty > 0:  # 값이 빠진 줄이 있으면 집계가 틀어지므로 저장하지 않고 멈춥니다
-            logging.error(f"필수 필드 {name} 가 비어 있는 줄이 {empty}건 있어 멈춥니다")
+            logging.error(f"[{day}] 필수 필드 {name} 가 비어 있는 줄이 {empty}건 있어 멈춥니다")
             raise SystemExit(1)
-    logging.info(f"[{day}] 입력 파일 전체에서 필수 필드({', '.join(REQUIRED)})가 비어 있는 줄 0건")
+    logging.info(f"[{day}] 필수 필드({', '.join(REQUIRED)})가 비어 있는 줄 0건")
 
-    # 전체가 아니라 처리할 날짜의 거래만 남긴 뒤 그 안에서 중복을 거릅니다
-    rows = raw.filter(F.to_date("block_time") == F.lit(day))
-    input_count = rows.count()
-    if input_count == 0:
-        logging.info(f"[{day}] 처리할 거래가 없어 저장하지 않습니다")
-        spark.stop()
-        return
-    unique = rows.dropDuplicates(["event_id"])  # 같은 event_id 는 한 줄만 남깁니다
+    input_count = raw.count()
+    if input_count == 0:  # 폴더는 있는데 파일이 비어 있는 경우
+        stop_empty(day)
+    unique = raw.dropDuplicates(["event_id"])  # 같은 event_id 는 한 줄만 남깁니다
     unique_count = unique.count()
 
     value_wei = F.col("value_wei").cast("decimal(38,0)")  # wei 정수 그대로 계산합니다(38자리까지)

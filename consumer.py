@@ -1,7 +1,8 @@
-"""Kafka 토픽 eth.blocks, eth.transactions 의 메시지를 읽어 토픽별 JSONL 파일에 덧붙여 저장합니다.
+"""Kafka 토픽 eth.blocks, eth.transactions 의 메시지를 읽어 토픽별·날짜별 JSONL 파일에 덧붙여 저장합니다.
+저장 위치는 data/consumed/<토픽>/date=<block_time 의 UTC 날짜>/data.jsonl 입니다.
 메시지 한 건을 파일에 쓴 뒤에 다음에 읽을 위치(offset + 1)를 커밋하므로, 멈췄다 다시 켜면 마지막으로 저장한 메시지 다음부터 이어 받습니다.
-같은 메시지가 다시 들어와도 거르지 않고 그대로 저장합니다(중복은 Spark 처리 단계 preprocess.py 에서 event_id 로 거릅니다).
-실행: 레포 루트에서 python consumer.py (끝낼 때는 Ctrl+C)
+같은 메시지가 다시 들어와도 거르지 않고 그대로 저장합니다(거래 중복은 Spark 처리 단계 preprocess.py 에서 event_id 로 거릅니다).
+실행: 레포 루트에서 .venv 를 켜고 python consumer.py (끝낼 때는 Ctrl+C)
 """
 import json
 import logging
@@ -12,20 +13,22 @@ from confluent_kafka import Consumer
 KAFKA_SERVER = "localhost:9092"  # docker compose 로 띄운 Kafka 주소
 TOPICS = ["eth.blocks", "eth.transactions"]  # 읽을 토픽
 GROUP_ID = "eth-jsonl-saver"  # 같은 이름으로 다시 켜면 커밋한 위치부터 이어 받습니다
-SAVE_DIR = "data/consumed"  # 저장 폴더(토픽 이름.jsonl 파일이 생깁니다)
+SAVE_DIR = "data/consumed"  # 저장 폴더(이 아래에 토픽 폴더와 날짜 폴더가 생깁니다)
 LOG_FILE = "logs/consumer.log"  # 로그 파일
 
 
 def save_message(topic: str, value: str) -> None:
-    """메시지 본문 한 줄을 토픽 이름의 JSONL 파일 끝에 덧붙입니다."""
-    with open(f"{SAVE_DIR}/{topic}.jsonl", "a", encoding="utf-8") as f:
+    """메시지 본문 한 줄을 그 토픽, 그 날짜 폴더의 JSONL 파일 끝에 덧붙입니다."""
+    day = json.loads(value)["block_time"][:10]  # "2026-12-16T02:23:11Z" 의 앞 10자가 UTC 날짜입니다
+    folder = f"{SAVE_DIR}/{topic}/date={day}"
+    os.makedirs(folder, exist_ok=True)
+    with open(f"{folder}/data.jsonl", "a", encoding="utf-8") as f:
         f.write(value + "\n")
 
 
 def main() -> None:
     """메시지를 계속 읽어 저장합니다. Ctrl+C 로 끝냅니다."""
-    for folder in (SAVE_DIR, "logs"):
-        os.makedirs(folder, exist_ok=True)
+    os.makedirs("logs", exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(message)s",

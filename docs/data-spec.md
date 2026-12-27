@@ -1,12 +1,12 @@
 # 데이터 명세서
 
-`producer.py` 가 만드는 블록·거래 레코드를 다룹니다. 2차시에는 로컬 JSONL 파일에 저장했고, 3차시부터는 맨 앞에 `event_id` 를 붙여 Kafka 로 보내며, `consumer.py` 가 받은 그대로 `data/consumed/<토픽>.jsonl` 에 저장합니다. 4차시부터는 금액의 원본 wei 정수 필드(`*_wei`)가 더 붙습니다. `preprocess.py` 가 만드는 집계 결과의 열은 [4차시 기록](04-spark-run.md)에 있습니다.
+`producer.py` 가 만드는 블록·거래 레코드를 다룹니다. 2차시에는 로컬 JSONL 파일에 저장했고, 3차시부터는 맨 앞에 `event_id` 를 붙여 Kafka 로 보내며, `consumer.py` 가 받은 그대로 `data/consumed/` 아래에 저장합니다. 4차시부터는 금액의 원본 wei 정수 필드(`*_wei`)가 더 붙습니다. 5차시부터는 저장 파일을 블록 시각(`block_time`)의 UTC 날짜 폴더로 나눕니다. `preprocess.py` 가 만드는 집계 결과의 열은 [4차시 기록](04-spark-run.md)에 있습니다.
 
 원본은 이더리움 공개 RPC 의 `eth_getBlockByNumber(번호, true)` 응답 한 종류입니다. 응답 하나를 블록 레코드 1건과 거래 레코드 여러 건으로 나눠 저장합니다. 두 레코드는 3차시부터 Kafka 토픽 `eth.blocks`, `eth.transactions` 의 메시지가 됩니다.
 
 ## 1. 데이터 사전
 
-### 블록: 토픽 `eth.blocks` → `data/consumed/eth.blocks.jsonl` (블록마다 1줄)
+### 블록: 토픽 `eth.blocks` → `data/consumed/eth.blocks/date=<날짜>/data.jsonl` (블록마다 1줄)
 
 2차시에는 `data/blocks/<블록 번호>.jsonl` 에 `event_id` 와 `base_fee_wei` 없이 저장했습니다([2차시 예시](../samples/saved_eth_blocks.jsonl)).
 
@@ -24,7 +24,7 @@
 | `base_fee_gwei` | 실수 (gwei) | 블록 기본료(읽기 편한 값) | 필수 | `baseFeePerGas` (16진수 wei) |
 | `base_fee_wei` | 정수 (wei) | 블록 기본료 원본 (4차시부터) | 필수 | `baseFeePerGas` 를 10진수 정수로 |
 
-### 거래: 토픽 `eth.transactions` → `data/consumed/eth.transactions.jsonl` (거래마다 1줄)
+### 거래: 토픽 `eth.transactions` → `data/consumed/eth.transactions/date=<날짜>/data.jsonl` (거래마다 1줄)
 
 2차시에는 `data/transactions/<블록 번호>.jsonl` 에 `event_id` 와 `*_wei` 필드 없이 저장했습니다([2차시 예시](../samples/saved_eth_transactions.jsonl)).
 
@@ -59,7 +59,7 @@
 
 - 2차시에는 같은 블록을 다시 받으면 같은 이름의 파일을 덮어써서, 파일 안에 같은 줄이 두 번 생기지 않습니다.
 - 3차시부터는 `consumer.py` 가 파일 끝에 덧붙이므로, 같은 블록을 다시 보내면 같은 줄이 두 번 저장됩니다. 거래 중복은 `preprocess.py`(Spark)가 날짜 단위로 `event_id` 를 보고 거릅니다([4차시 기록](04-spark-run.md)). 지금 Spark 는 거래 파일만 읽으므로, 블록 파일의 중복은 아직 거르지 않습니다.
-- 최신 블록이 드물게 다른 블록으로 바뀌는 체인 재구성(reorg)은 다루지 않습니다. 같은 번호의 블록 내용이 바뀌어도 알아채지 못합니다.
+- 최신 블록은 드물게 다른 블록으로 바뀔 수 있습니다(체인 재구성, reorg). 그래서 5차시부터는 더 바뀌지 않는다고 보는 확정된(finalized) 블록까지만 받습니다. 그만큼 최신 블록보다 늦습니다([잰 값](05-airflow-run.md#데이터가-얼마나-늦게-들어오는지)).
 
 ## 3. 품질 규칙
 

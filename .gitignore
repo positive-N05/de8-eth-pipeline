@@ -9,6 +9,7 @@ checkpoints/
 
 # Airflow·Spark 로컬 실행 파일
 airflow/
+.venv-airflow/
 logs/
 *.db
 spark-warehouse/

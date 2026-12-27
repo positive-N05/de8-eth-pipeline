@@ -1,13 +1,12 @@
-"""data/consumed/ 의 JSONL 파일에서 저장 건수와 고유 건수(event_id 기준)를 셉니다.
+"""data/consumed/ 의 토픽별·날짜별 JSONL 파일에서 저장 건수와 고유 건수(event_id 기준)를 셉니다.
 실행: 레포 루트에서 python count.py
 """
+import glob
 import json
-
-FILES = ["data/consumed/eth.blocks.jsonl", "data/consumed/eth.transactions.jsonl"]
 
 
 def main() -> None:
-    for path in FILES:
+    for path in sorted(glob.glob("data/consumed/*/date=*/data.jsonl")):
         event_ids = []
         with open(path, encoding="utf-8") as f:
             for line in f:
