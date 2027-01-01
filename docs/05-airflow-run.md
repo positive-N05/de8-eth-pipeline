@@ -1,5 +1,7 @@
 # 5차시: Airflow 로 날짜마다 실행
 
+> 5차시 당시의 기록입니다. 5차시 코드는 커밋 `9a6bb4a` 에 있습니다. 그 뒤 Spark 앞에 거래 건수를 확인하는 `check_counts` task 를 넣어, 거래가 일부만 들어온 날짜도 실패로 끝나게 했습니다([6차시 기록](06-load-test.md)). 지금 상태는 [README](../README.md)를 보세요.
+
 4차시의 Spark 작업(`preprocess.py`)을 Airflow 가 날짜를 넘겨 주며 실행하게 하고, 여러 날짜의 실행 결과와 실제 건수가 맞는지 확인했습니다. 설치와 실행 방법, DAG 설명은 [README](../README.md#airflow-dag-dagsblock_gas_dailypy)에 있습니다.
 
 **실행 환경:** macOS (Apple Silicon), Airflow 3.4.1 (`airflow standalone`), Python 3.14.10, Java 17, PySpark 4.3.0 (로컬 모드)

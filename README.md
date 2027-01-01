@@ -3,7 +3,7 @@
 ## 프로젝트 목표
 이더리움 블록·거래를 실시간으로 수집해 **가스비 추이와 대형 ETH 송금**을 확인하는 데이터 파이프라인을 만듭니다.
 
-> **지금 상태:** 수집(`producer.py`) → Kafka → 파일 저장(`consumer.py`) → Spark 로 중복을 거르고 블록별 가스비를 집계해 날짜별 Parquet 로 저장(`preprocess.py`)하고, 이 Spark 작업을 Airflow 가 날짜를 넘겨 주며 실행(`dags/block_gas_daily.py`)하는 것까지 실행했습니다. PostgreSQL·조회 API 는 다음 단계입니다. 회차별 실행 기록은 [아래](#회차별-실행-기록)에 있습니다.
+> **지금 상태:** 수집(`producer.py`) → Kafka → 파일 저장(`consumer.py`) → Spark 로 중복을 거르고 블록별 가스비를 집계해 날짜별 Parquet 로 저장(`preprocess.py`)하고, Airflow 가 날짜마다 건수를 확인한 뒤 이 Spark 작업을 실행(`dags/block_gas_daily.py`)하는 것까지 실행했습니다. PostgreSQL·조회 API 는 다음 단계입니다. 회차별 실행 기록은 [아래](#회차별-실행-기록)에 있습니다.
 
 ## 데이터
 
@@ -103,7 +103,7 @@ flowchart LR
 1. `producer.py` 가 새로 확정된 블록을 받아 블록 정보와 거래를 Kafka 토픽 두 개에 보냅니다. 한 블록의 메시지가 모두 전송된 것을 확인한 뒤 그 블록 번호를 파일에 적어 두어서, 다시 켜면 그다음 블록부터 받습니다.
 2. `consumer.py` 가 두 토픽을 읽어 받은 그대로 JSONL 파일에 덧붙입니다. 파일은 블록 시각의 UTC 날짜 폴더로 나눕니다. 같은 블록을 다시 보내면 같은 줄이 두 번 저장됩니다.
 3. `preprocess.py`(Spark 배치)가 한 날짜에 저장된 거래를 읽어 `event_id` 로 중복을 거르고, 블록별 가스비 요약을 날짜 폴더에 Parquet 로 저장합니다.
-4. Airflow DAG `block_gas_daily` 가 처리할 날짜를 넘겨 주며 3번을 실행합니다.
+4. Airflow DAG `block_gas_daily` 가 처리할 날짜의 거래 수가 맞는지 확인한 뒤, 날짜를 넘겨 주며 3번을 실행합니다.
 
 | 단계 | 기술 | 고른 이유 |
 |---|---|---|
@@ -205,23 +205,24 @@ airflow dags unpause block_gas_daily
 airflow dags trigger block_gas_daily --logical-date 2026-12-17 --run-id manual__2026-12-17
 ```
 
-`producer.py` 는 두 토픽 전송을 확인한 마지막 블록 번호를 `data/last_sent_block.txt` 에 적고, 파일이 없으면 확정된 블록 가운데 가장 최근 것부터 시작합니다. `--from` 을 쓰면 이 파일을 읽지도 쓰지도 않아서, 지난 구간을 다시 보내도 평소 수집 위치가 바뀌지 않습니다. `data/`, `output/`, `logs/`, `airflow/` 는 `.gitignore` 대상이라 GitHub 에 올리지 않습니다. 5차시 결과에 쓴 입력을 다시 만드는 명령은 [5차시 기록](docs/05-airflow-run.md#입력-데이터)에 있습니다.
+`producer.py` 는 두 토픽 전송을 확인한 마지막 블록 번호를 `data/last_sent_block.txt` 에 적고, 파일이 없으면 확정된 블록 가운데 가장 최근 것부터 시작합니다. `--from` 을 쓰면 이 파일을 읽지도 쓰지도 않아서, 지난 구간을 다시 보내도 평소 수집 위치가 바뀌지 않습니다. `data/`, `output/`, `logs/`, `airflow/` 는 `.gitignore` 대상이라 GitHub 에 올리지 않습니다. 5차시 결과에 쓴 입력을 다시 만드는 명령은 [5차시 기록](docs/05-airflow-run.md#입력-데이터)에 있고, 데이터를 늘려 보내는 `replay.py` 는 [6차시 기록](docs/06-load-test.md)에 있습니다.
 
 ## Airflow DAG (`dags/block_gas_daily.py`)
 
 | 항목 | 내용 |
 |---|---|
 | DAG 이름 | `block_gas_daily` |
-| task 순서 | `spark_block_gas` 하나입니다. 이 task 가 `preprocess.py` 를 실행합니다. |
-| 날짜 전달 | Airflow 실행 날짜(logical date) → `{{ ds }}` → `spark-submit preprocess.py --date {{ ds }}`. 코드에 날짜를 적어 두지 않습니다. |
+| task 순서 | `check_counts`(블록에 적힌 거래 수와 중복을 뺀 저장 거래 수 비교) → `spark_block_gas`(`preprocess.py` 실행) |
+| 날짜 전달 | Airflow 실행 날짜(logical date) → `{{ ds }}` → `check_counts` 와 `spark-submit preprocess.py --date {{ ds }}`. 코드에 날짜를 적어 두지 않습니다. |
 | 날짜 기준 | **UTC**. 블록 시각(`block_time`)의 UTC 날짜입니다. Airflow 화면에서 실행할 때도 화면 시간대를 UTC 로 두고 날짜를 고릅니다. |
 | 실행 방법 | 날짜를 지정해 직접 실행합니다(`schedule=None`). 한 번에 한 날짜만 실행합니다(`max_active_runs=1`). |
 | 실패하면 | 1분 뒤 한 번 더 시도하고, 그래도 실패하면 실패로 끝냅니다. |
 | 입력이 0건인 날짜 | 로그에 이유를 남기고 **실패**로 끝냅니다. 성공으로 두면 그 날짜를 다시 수집해야 한다는 것을 알 수 없기 때문입니다. |
+| 거래가 일부만 들어온 날짜 | `check_counts` 가 **실패**로 끝내고 Spark 를 실행하지 않습니다([6차시 기록](docs/06-load-test.md#오류-2-일부만-들어온-날짜)). |
 
 - 수집(`producer.py`, `consumer.py`)은 평소 계속 켜 두는 프로그램이라 DAG 에 넣지 않았습니다.
-- 성공은 받아 둔 거래를 모두 처리했다는 뜻이고, 하루치 블록이 빠짐없이 있다는 뜻은 아닙니다.
-- 최근 며칠을 다시 처리하지는 않습니다. 이번에 잰 지연은 하루보다 훨씬 짧아서([잰 값](docs/05-airflow-run.md#데이터가-얼마나-늦게-들어오는지)), 그날의 확정된 블록을 모두 받은 뒤 한 번 처리하면 됩니다. 수집이 늦어진 날짜는 데이터를 받은 뒤 처리합니다. 이미 실행한 날짜는 Clear 로 다시 실행하고, 실행한 적이 없는 날짜는 날짜를 지정해 실행합니다.
+- 성공은 받아 둔 블록에 적힌 거래 수의 합계와 중복을 뺀 저장 거래 수가 같고, 그 거래를 집계했다는 뜻입니다. 하루치 블록이 모두 있다는 뜻은 아닙니다.
+- 최근 며칠을 다시 처리하지는 않습니다. 이번에 잰 지연은 하루보다 훨씬 짧아서([잰 값](docs/05-airflow-run.md#데이터가-얼마나-늦게-들어오는지)), 그날의 확정된 블록을 모두 받은 뒤 한 번 처리하면 됩니다. 수집이 늦어진 날짜는 데이터를 받은 뒤 처리합니다. 이미 실행한 날짜는 `check_counts` 부터 Clear 로 다시 실행하고(`spark_block_gas` 만 Clear 하면 건수를 다시 확인하지 않습니다), 실행한 적이 없는 날짜는 날짜를 지정해 실행합니다.
 
 ## Spark 작업 (`preprocess.py`)
 
@@ -246,6 +247,7 @@ airflow dags trigger block_gas_daily --logical-date 2026-12-17 --run-id manual__
 | Kafka (3차시) | 블록 26개(거래 5,541건)를 보낸 뒤 마지막 10블록을 다시 보내 저장 7,492건, 고유 5,541건. consumer 를 껐다 켜도 멈춘 곳부터 이어 받음 |
 | Spark (4차시) | 입력 7,492건 → 중복을 거른 뒤 5,541건 → 블록별 집계 26행. 같은 입력으로 다시 실행해도 같고, 한 블록을 원본에서 직접 계산한 값과 같음 |
 | Airflow (5차시) | 12-16(7,492 → 5,541 → 26행)과 12-17(5,584 → 5,584 → 26행) 성공. 12-17 을 Clear 로 다시 실행해도 두 날짜 모두 결과가 같음. 입력이 없는 12-01 은 실패 |
+| 로드 테스트 (6차시) | 거래를 5,584건에서 55,840건으로 늘리니 수집·저장은 24.8초 → 216.5초, Spark 는 12.5초 → 14.4초. 도중에 끈 Spark 는 재시도로 복구됨. 거래 50건이 빠져도 성공하던 것을 실패하도록 고침 |
 
 ## 회차별 실행 기록
 
@@ -255,6 +257,7 @@ airflow dags trigger block_gas_daily --logical-date 2026-12-17 --run-id manual__
 | 3차시 | [Kafka 를 거쳐 저장](docs/03-kafka-run.md): 토픽 구성, 같은 데이터 다시 보내기, 건수 표 |
 | 4차시 | [Spark 로 중복을 거르고 집계](docs/04-spark-run.md): wei 원본 필드, 건수 표, 직접 확인 |
 | 5차시 | [Airflow 로 날짜마다 실행](docs/05-airflow-run.md): 날짜별 건수 표, 한 날짜 다시 실행, 빈 날짜, 화면 캡처 |
+| 6차시 | [데이터를 늘리고 오류 내 보기](docs/06-load-test.md): 1배와 10배 비교, Spark 강제 종료, 일부만 들어온 날짜 |
 | 공통 | [데이터 명세서](docs/data-spec.md) |
 
 ## 진행 계획
@@ -266,8 +269,8 @@ airflow dags trigger block_gas_daily --logical-date 2026-12-17 --run-id manual__
 | 3 | Kafka 수집 | `docker-compose.yml`(Kafka), `producer.py` 의 Kafka 전송, `consumer.py`, `count.py` |
 | 4 | Spark 전처리·저장 | `preprocess.py`(중복 제거, 블록별 집계, 날짜별 Parquet), wei 원본 필드, `producer.py --until` |
 | 5 | Airflow | `dags/block_gas_daily.py`(날짜를 받아 `preprocess.py` 실행), 날짜별 입력 폴더, 확정된 블록만 수집, `producer.py --from` |
-| 6 | 로드 테스트·장애 대응 | 저장해 둔 블록을 빠르게 재생해 처리량 측정, 재시작 후 누락·중복 확인 |
-| 7 | (선택) API 연동 | PostgreSQL 조회 테이블, FastAPI endpoint |
+| 6 | 로드 테스트·장애 대응 | `replay.py`(저장해 둔 데이터를 늘려 다시 보내기), DAG 의 `check_counts` |
+| 7 | (선택) 조회 | 그래프 DB(Neo4j)로 주소 사이의 송금 조회, PostgreSQL 조회 테이블, FastAPI endpoint |
 | 8 | 최종 발표 | 데모 |
 
 ## 샘플 다시 받기
